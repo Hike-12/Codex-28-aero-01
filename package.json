@@ -1,10 +1,11 @@
 {
-  "name": "paperwind-lab",
+  "name": "aero-01",
   "version": "1.0.0",
-  "description": "",
+  "description": "AERO // 01 — interactive paper airplane wind tunnel and flight simulator.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview"
   },
   "type": "module",

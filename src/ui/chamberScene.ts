@@ -1,179 +1,308 @@
 import * as THREE from 'three'
+import type { ChamberAudio } from '../audio/chamberAudio'
 import { createChamber } from '../geometry/chamber'
+import { createEffects } from '../geometry/flightEffects'
 import { createGlider } from '../geometry/glider'
-import { advanceFlight, LAUNCH_HEIGHT, startFlight, STEP, type Flight, type Setup } from '../physics/aero'
+import { createHall } from '../geometry/hall'
+import { surfaceHeight } from '../geometry/hallSurfaces'
+import { createInstruments } from '../geometry/instruments'
+import { finishes, studioLights } from '../geometry/studio'
+import { advanceFlight, airframe, LAUNCH_HEIGHT, startFlight, STEP, tunnelForces,
+  type Airframe, type Flight, type Setup, type Vector } from '../physics/aero'
+import { readRecord, saveRecord } from '../physics/record'
 import { createStreamlines } from '../shaders/streamlines'
+import { cameraRig, type CameraView, type Phase } from './camera'
 
-export type Phase = 'ready' | 'launching' | 'flight' | 'landed'
-export type View = 'perspective' | 'side'
-type Inputs = { setup: Setup; smoke: boolean; view: View }
-type Report = (phase: Phase, flight: Flight | null) => void
+export type Snapshot = {
+  phase: Phase
+  flight: Flight | null
+  best: number | null
+  newBest: boolean
+}
+type Controls = { setup: Setup; vectors: boolean; view: CameraView; audio: ChamberAudio | null }
 
-const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+function releaseResources(scene: THREE.Scene) {
+  const resources = new Set<{ dispose(): void }>()
+  if (scene.environment) resources.add(scene.environment)
+  scene.traverse((object) => {
+    if (object instanceof THREE.InstancedMesh || object instanceof THREE.DirectionalLight) resources.add(object)
+    if (object instanceof THREE.Mesh || object instanceof THREE.Line || object instanceof THREE.Points ||
+      object instanceof THREE.Sprite) {
+      resources.add(object.geometry)
+      const materials = Array.isArray(object.material) ? object.material : [object.material]
+      for (const item of materials) {
+        resources.add(item)
+        for (const value of Object.values(item)) if (value instanceof THREE.Texture) resources.add(value)
+      }
+    }
+  })
+  resources.forEach((resource) => resource.dispose())
+}
 
-export function mountChamber(canvas: HTMLCanvasElement, read: () => Inputs, report: Report) {
-  const context = canvas.getContext('webgl2', { antialias: true, alpha: false })
+function rest(body: THREE.Group, flight: Flight, plane: Airframe, elapsed: number, quiet: boolean) {
+  const progress = quiet ? 1 : Math.min(elapsed / 0.62, 1)
+  const slide = (1 - (1 - progress) ** 3) * 0.031
+  const remaining = Math.exp(-progress * 7) * (1 - progress)
+  const bounce = Math.sin(progress * 14)
+  const hop = Math.min(0.035, Math.abs(flight.velocity.y) * 0.009) * Math.abs(bounce) * remaining
+  const pitch = (flight.pitch + 0.61 * bounce) * remaining
+  const roll = (flight.roll + 0.43 * Math.sin(progress * 19)) * remaining
+  body.position.set(flight.position.x + flight.velocity.x * slide,
+    plane.groundHeight + hop + Math.abs(Math.sin(roll)) * plane.span * 0.28,
+    flight.position.z + flight.velocity.z * slide)
+  body.rotation.set(roll, -flight.yaw, pitch, 'YZX')
+}
+
+export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read: () => Controls,
+  report: (data: Snapshot) => void, ready: () => void) {
+  const context = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })
   if (!context) return null
   const renderer = new THREE.WebGLRenderer({ canvas, context })
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5))
   renderer.shadowMap.enabled = true
   renderer.shadowMap.type = THREE.PCFShadowMap
-
+  renderer.shadowMap.autoUpdate = false
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x1b1e20)
-  scene.fog = new THREE.Fog(0x1b1e20, 6, 20)
-  const camera = new THREE.PerspectiveCamera(38, 1, 0.055, 40)
-  const target = new THREE.Vector3(0.18, 1.02, 0)
-  camera.position.set(2.65, 2.48, 4.65)
-  camera.lookAt(target)
+  scene.background = new THREE.Color(0xd7d9d8)
+  scene.fog = new THREE.FogExp2(0xd3d7d8, 0.015)
+  scene.environment = studioLights()
+  scene.environmentIntensity = 0.38
+  const camera = cameraRig(canvas)
+  const m = finishes()
+  const chamber = createChamber(m)
+  const glider = createGlider()
+  const body = glider.group
+  const smoke = createStreamlines()
+  const instruments = createInstruments()
+  const effects = createEffects(m)
+  const hall = createHall(m)
+  // Keep the local lab light in the scene as it falls out of range. Changing the
+  // light count would recompile every lit material as the glider exits the collar.
+  scene.add(chamber.group, chamber.light, body, smoke.mesh, instruments.group, effects.group, hall.group)
 
-  scene.add(new THREE.HemisphereLight(0xf8f3e8, 0x90908a, 2.08))
-  const key = new THREE.DirectionalLight(0xfff3dc, 2.45)
-  key.position.set(-2.5, 5.8, 2.4)
+  const ambient = new THREE.HemisphereLight(0xfffefa, 0xa1a6ae, 0.94)
+  const key = new THREE.DirectionalLight(0xfff5e7, 1.49)
+  key.position.set(-0.185, LAUNCH_HEIGHT + 0.70, -0.33)
+  key.target.position.set(0, LAUNCH_HEIGHT, 0)
   key.castShadow = true
   key.shadow.mapSize.set(1024, 1024)
-  key.shadow.normalBias = 0.025
-  key.shadow.camera.left = key.shadow.camera.bottom = -3
-  key.shadow.camera.right = key.shadow.camera.top = 3
-  scene.add(key, key.target)
-  const fill = new THREE.DirectionalLight(0xbcc9cf, 0.75)
-  fill.position.set(3, 1, -3)
-  scene.add(fill)
+  key.shadow.radius = 11
+  key.shadow.normalBias = 0.00038
+  key.shadow.bias = -0.00012
+  Object.assign(key.shadow.camera, { near: 0.04, far: 1.5, top: 0.31, bottom: -0.31, left: -0.31, right: 0.31 })
+  key.shadow.camera.updateProjectionMatrix()
+  const rim = new THREE.DirectionalLight(0xeaf5ff, 0.92)
+  rim.position.set(1, 0.14, 0.65)
+  scene.add(key, key.target, rim, ambient)
 
-  const chamber = createChamber()
-  const glider = createGlider()
-  const smoke = createStreamlines()
-  scene.add(chamber.group, glider.group, smoke.lines)
-
-  const observer = new ResizeObserver(() => {
-    const { clientWidth, clientHeight } = canvas
-    if (!clientWidth || !clientHeight) return
-    camera.aspect = clientWidth / clientHeight
-    camera.fov = camera.aspect < 1.25 ? 46 : 37
-    camera.updateProjectionMatrix()
-    renderer.setSize(clientWidth, clientHeight, false)
-  })
-  observer.observe(canvas)
-
-  let phase: Phase = 'ready'
-  let flight: Flight | null = null
-  let runSetup: Setup | null = null
-  let previous = 0
-  let elapsed = 0
-  let launchTime = 0
-  let accumulator = 0
-  let lastReport = 0
-  let lastSmoke = -1
-  let smokeFan = -1
-  let smokeVent = -1
-  let fold = 1
-  let dihedral = -1
-  let raf = 0
-  let follow = 0
-  const cameraGoal = new THREE.Vector3()
-
-  function frame(now: number) {
-    const dt = previous ? Math.min((now - previous) / 1000, 0.10) : 0
-    previous = now
-    elapsed += dt
-    const input = read()
-    const setup = runSetup ?? input.setup
-    const quiet = reducedMotion.matches
-    const transition = quiet ? 0.12 : 0.96
-
-    if (phase === 'launching' && elapsed - launchTime >= transition) {
-      flight = startFlight(setup)
-      phase = 'flight'
-      report(phase, flight)
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const compact = window.matchMedia('(max-width: 760px) and (orientation: portrait)')
+  function resize() {
+    const width = Math.max(1, canvas.clientWidth)
+    const height = Math.max(1, canvas.clientHeight)
+    const ratio = Math.min(devicePixelRatio, 2, Math.sqrt(3200000 / (width * height)))
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      renderer.setPixelRatio(ratio)
+      renderer.setSize(width, height, false)
     }
-    if (phase === 'flight' && flight) {
+    camera.resize(width, height, compact.matches || rail.dataset.collapsed === 'true' ? 0 : rail.offsetWidth + 28,
+      compact.matches ? Math.max(152, rail.offsetHeight + 24) : 0)
+  }
+  resize()
+  const observer = new ResizeObserver(resize)
+  observer.observe(canvas)
+  observer.observe(rail)
+
+  let phase: Phase = 'tunnel'
+  let flight: Flight | null = null
+  let previousDesign = read().setup
+  let plane = airframe(previousDesign)
+  let target = plane
+  let changed = true
+  let updatePrediction = true
+  let best = readRecord()
+  let newBest = false
+  let path: Vector[] = []
+  let elapsed = 0
+  let phaseTime = 0
+  let accumulator = 0
+  let sinceImpact = 0
+  let previous = 0
+  let lastReport = 0
+  let lastAudio = 0
+  let frameId = 0
+  let reducedFrame = false
+  let firstFrame = true
+
+  function publish() {
+    canvas.dataset.phase = phase
+    report({ phase, flight, best: best?.distance ?? null, newBest })
+    lastReport = elapsed
+  }
+
+  function model(dt: number, immediate: boolean) {
+    const design = read().setup
+    if (design !== previousDesign) {
+      previousDesign = design
+      target = airframe(design)
+      changed = true
+      updatePrediction = true
+    }
+    if (!changed) return
+    const eased = { ...plane }
+    const blend = immediate ? 1 : 1 - Math.exp(-dt * 19)
+    changed = false
+    for (const field of Object.keys(plane) as (keyof Airframe)[]) {
+      const delta = target[field] - plane[field]
+      if (Math.abs(delta) < 0.000001 || immediate) eased[field] = target[field]
+      else {
+        changed = true
+        eased[field] += delta * blend
+      }
+    }
+    plane = eased
+    const forces = tunnelForces(plane)
+    glider.fold(plane)
+    body.position.set(0, LAUNCH_HEIGHT, 0)
+    body.rotation.set(0, 0, plane.pitch, 'YZX')
+    smoke.shape(plane, forces)
+    instruments.position(plane, forces)
+    if (updatePrediction) {
+      instruments.predict(target)
+      updatePrediction = false
+    }
+    renderer.shadowMap.needsUpdate = true
+  }
+
+  function launch() {
+    if (firstFrame || phase !== 'tunnel' || context!.isContextLost()) return
+    model(0, true)
+    phase = 'release'
+    phaseTime = 0
+    path = [{ x: 0, y: LAUNCH_HEIGHT, z: 0 }]
+    effects.prepare(best)
+    read().audio?.release()
+    publish()
+  }
+
+  function reset() {
+    if (firstFrame) return
+    phase = 'tunnel'
+    flight = null
+    path = []
+    changed = true
+    reducedFrame = false
+    newBest = false
+    phaseTime = sinceImpact = accumulator = 0
+    camera.reset()
+    model(0, true)
+    publish()
+  }
+
+  function advance(dt: number, quiet: boolean) {
+    if (!flight) return
+    if (!flight.landed) {
       accumulator += dt
       while (accumulator >= STEP && !flight.landed) {
-        flight = advanceFlight(flight, setup)
+        flight = advanceFlight(flight, plane)
+        if (flight.time >= path.length / 30) path.push(flight.position)
         accumulator -= STEP
       }
       if (flight.landed) {
-        phase = 'landed'
-        report(phase, flight)
-      } else if (elapsed - lastReport > 0.08) {
-        lastReport = elapsed
-        report(phase, flight)
+        read().audio?.tap(flight.airspeed)
+        path.push(flight.position)
+        const result = saveRecord(flight.position.x, path, best)
+        newBest = result.path === path
+        best = result
       }
     }
-    const launchProgress = phase === 'launching' ? (elapsed - launchTime) / transition : 0
-    const foldAmount = phase === 'launching' && !quiet
-      ? THREE.MathUtils.smoothstep(launchProgress, 0.20, 0.86) : 1
-    if (foldAmount !== fold || setup.dihedral !== dihedral) {
-      glider.fold(foldAmount, setup.dihedral)
-      fold = foldAmount
-      dihedral = setup.dihedral
+    if (flight.landed) {
+      sinceImpact += dt
+      rest(body, flight, plane, sinceImpact, quiet)
+      if (phase !== 'landed' && (sinceImpact >= 0.64 || quiet)) {
+        phase = 'landed'
+        phaseTime = 0
+        publish()
+      }
+    } else {
+      body.position.copy(flight.position)
+      body.rotation.set(flight.roll, -flight.yaw, flight.pitch, 'YZX')
     }
-
-    const inAir = flight !== null
-    const x = flight?.position.x ?? 0
-    const y = flight?.position.y ?? LAUNCH_HEIGHT
-    const z = flight?.position.z ?? 0
-    glider.group.position.set(x, y, z)
-    glider.group.rotation.set(flight?.roll ?? 0, 0, phase === 'landed' ? 0 : (flight?.pitch ?? 0.075))
-    const size = flight ? THREE.MathUtils.lerp(1.75, 0.19, THREE.MathUtils.smoothstep(flight.time, 0, 0.43)) : 1.75
-    glider.group.scale.setScalar(size)
-    follow = THREE.MathUtils.lerp(follow, x, quiet ? 1 : 1 - Math.exp(-dt * 9))
-
-    const side = input.view === 'side'
-    const tight = camera.aspect < 1.25
-    const lookZ = THREE.MathUtils.clamp(z, -0.5, 0.5) * 0.6
-    target.set(follow + (inAir ? 0.4 : 0.12), inAir ? Math.max(0.45, y * 0.73) : 1.08, lookZ)
-    cameraGoal.set(follow + (side ? 0.1 : 2.48), (side ? 1.7 : 2.55) + (inAir ? y * 0.14 : 0), (tight ? 5.05 : 4.45) + lookZ)
-    camera.position.lerp(cameraGoal, quiet ? 1 : 1 - Math.exp(-dt * 8))
-    camera.lookAt(target)
-    key.target.position.x = follow
-    key.position.x = follow - 2.5
-    if (!quiet) chamber.rotor.rotation.z -= dt * setup.fan / 100 * 8
-
-    smoke.lines.visible = input.smoke
-    smoke.lines.position.x = inAir ? follow * 0.75 : 0
-    if (input.smoke && (elapsed - lastSmoke > 1 / 28 || smokeFan !== setup.fan || smokeVent !== setup.vent)) {
-      smoke.update(quiet ? 0 : flight?.time ?? elapsed, setup, smoke.lines.position.x)
-      lastSmoke = elapsed
-      smokeFan = setup.fan
-      smokeVent = setup.vent
-    }
-    renderer.render(scene, camera)
-    canvas.dataset.phase = phase
-    raf = requestAnimationFrame(frame)
+    if (body.position.y < 0.22) glider.clearFloor(surfaceHeight(body.position.x, body.position.z))
+    if (phase === 'flight' && elapsed - lastReport > 1 / 15) publish()
   }
 
-  raf = requestAnimationFrame(frame)
+  function render(now: number) {
+    const dt = previous ? Math.min((now - previous) / 1000, 0.1) : 0
+    previous = now
+    elapsed += dt
+    phaseTime += dt
+    const quiet = reduced.matches
+    const { view, vectors, audio } = read()
+    if (phase === 'tunnel') model(dt, quiet || !reducedFrame)
+    const duration = quiet ? 0.24 : 1.34
+    const sequence = phase === 'tunnel' ? 0 : phase === 'release' ? Math.min(1, phaseTime / duration) : 1
+    const retract = THREE.MathUtils.smoothstep(sequence, 0.66, 1)
+    const aperture = THREE.MathUtils.smoothstep(sequence, 0.28, 0.90)
+    const turning = quiet ? Math.floor(sequence) : THREE.MathUtils.smoothstep(sequence, 0, 0.83)
+    if (phase === 'release' && sequence === 1) {
+      phase = 'flight'
+      phaseTime = 0
+      flight = startFlight(plane)
+      audio?.launch()
+      publish()
+    } else if (phase === 'flight' || phase === 'landed') {
+      // Briefly slow the view through the collar, preserving each fixed physics step.
+      const speed = quiet || phase === 'landed' ? 1 : 0.14 + 0.86 * THREE.MathUtils.smoothstep(phaseTime - dt / 2, 0, 0.26)
+      advance(dt * speed, quiet)
+    }
+    chamber.group.visible = !flight || flight.time < 0.29
+    if (chamber.group.visible) {
+      chamber.update(plane, aperture, retract)
+      if (phase === 'release') renderer.shadowMap.needsUpdate = true
+    }
+    // Upload the hangar while the closed doors still hide it. Its first draw
+    // otherwise synchronizes the GPU as the doors begin to slide.
+    hall.group.visible = firstFrame || sequence > 0.18
+    effects.group.visible = !!flight
+    if (hall.group.visible) hall.animate(quiet ? 0 : elapsed, flight?.time ?? 0)
+    instruments.group.visible = phase === 'tunnel'
+    instruments.vectors.visible = vectors
+    smoke.animate(quiet ? 0 : dt, plane.speed, 1 - THREE.MathUtils.smoothstep(sequence, 0, 0.57))
+    if (flight) effects.animate(body, glider.tips, flight, sinceImpact)
+    key.shadow.intensity = 1 - retract
+    // Skylight bays alternate with shadow from the concrete crossbeams.
+    const sunlight = flight && !quiet ? 0.5 + 0.5 * Math.cos((body.position.x - 2.2) * 2 * Math.PI / 5) : 0.5
+    key.intensity = 1.49 - retract * (0.74 - sunlight * 0.44)
+    ambient.intensity = 0.94 - retract * 0.19
+    camera.update(phase, view, flight, body.position, turning, dt, quiet)
+    if (phase === 'tunnel' && vectors) instruments.annotate(camera.camera, canvas.clientWidth, canvas.clientHeight)
+    if (audio && elapsed - lastAudio > 0.07) {
+      audio.speed(flight ? flight.landed ? 0 : flight.airspeed : plane.speed * (1 - aperture), !flight)
+      lastAudio = elapsed
+    }
+    renderer.render(scene, camera.camera)
+    if (firstFrame) {
+      firstFrame = false
+      publish()
+      ready()
+    }
+    reducedFrame = true
+    frameId = requestAnimationFrame(render)
+  }
+  let disposed = false
+  model(0, true)
+  // Precompile the hall and the optional instrumentation along with the chamber.
+  const prepared = renderer.compileAsync(scene, camera.camera).then(() => {
+    if (!disposed) frameId = requestAnimationFrame(render)
+  })
   return {
-    launch() {
-      if (phase === 'launching' || phase === 'flight') return
-      runSetup = { ...read().setup }
-      flight = null
-      accumulator = 0
-      launchTime = elapsed
-      phase = 'launching'
-      report(phase, null)
-    },
-    reset() {
-      flight = null
-      runSetup = null
-      accumulator = 0
-      phase = 'ready'
-      report(phase, null)
-    },
+    launch, reset, prepared, resetCamera: camera.reset,
     dispose() {
-      cancelAnimationFrame(raf)
+      disposed = true
+      cancelAnimationFrame(frameId)
       observer.disconnect()
-      const materials = new Set<THREE.Material>()
-      scene.traverse((object) => {
-        if (object instanceof THREE.Mesh || object instanceof THREE.Line) {
-          object.geometry.dispose()
-          const list = Array.isArray(object.material) ? object.material : [object.material]
-          for (const material of list) materials.add(material)
-        }
-      })
-      for (const material of materials) material.dispose()
-      key.shadow.dispose()
+      camera.dispose()
+      releaseResources(scene)
       renderer.dispose()
     },
   }

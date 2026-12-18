@@ -1,220 +1,249 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { createChamberAudio } from '../audio/chamberAudio'
-import { defaults, wingLoading, type Flight, type Setup } from '../physics/aero'
-import { Icon } from './Icon'
-import { mountChamber, type Phase, type View } from './chamberScene'
+import { useEffect, useRef, useState } from 'react'
+import { createChamberAudio, type ChamberAudio } from '../audio/chamberAudio'
+import { DEG, airframe, defaults, tunnelForces, type Setup } from '../physics/aero'
+import type { mountChamber, Snapshot } from './chamberScene'
+import type { CameraView } from './camera'
+import { Icon, Mark } from './Icon'
+import { Inspector } from './Inspector'
 
-const controls = [
-  { key: 'speed', label: 'Launch speed', min: 4, max: 12, step: 0.1, unit: 'm/s' },
-  { key: 'trim', label: 'Nose weight', min: 0, max: 4, step: 0.1, unit: 'g' },
-  { key: 'dihedral', label: 'Wing dihedral', min: 0, max: 22, step: 1, unit: '°' },
-  { key: 'fan', label: 'Hallway fans', min: 0, max: 100, step: 1, unit: '%' },
-  { key: 'vent', label: 'Floor vents', min: 0, max: 100, step: 1, unit: '%' },
-] as const
+const phaseLabels = { tunnel: 'Tunnel', release: 'Launching', flight: 'Flight', landed: 'Landed' }
+const views = { tail: 'Tail chase', side: 'Side telemetry', orbit: 'Free orbit' } as const
+type SceneStatus = 'preparing' | 'ready' | 'unsupported' | 'lost' | 'failed'
 
-const status: Record<Phase, string> = {
-  ready: 'Ready for launch', launching: 'Folding airframe', flight: 'Flight in progress', landed: 'Touchdown recorded',
-}
-
-function Setting({ control, value, onChange }: {
-  control: (typeof controls)[number]; value: number; onChange: (value: number) => void
-}) {
-  const { key, label, min, max, step, unit } = control
-  const fill = (value - min) / (max - min) * 100
+function Metric({ label, value, unit, alert = false }: { label: string; value: string; unit?: string; alert?: boolean }) {
   return (
-    <div className="setting">
-      <div className="setting-label">
-        <label htmlFor={key}>{label}</label>
-        <output htmlFor={key}>{value.toFixed(step < 1 ? 1 : 0)} <span>{unit}</span></output>
-      </div>
-      <input id={key} type="range" min={min} max={max} step={step} value={value}
-        aria-valuetext={value + ' ' + unit} style={{ '--fill': fill + '%' } as CSSProperties}
-        onChange={(event) => onChange(event.currentTarget.valueAsNumber)} />
+    <div className="metric" data-alert={alert}>
+      <dt>{label}</dt>
+      <dd>{value}{unit && <span>{unit}</span>}</dd>
     </div>
   )
 }
 
-function Metric({ label, value, unit }: { label: string; value: string; unit: string }) {
-  return <div className="metric"><dt>{label}</dt><dd>{value}<span>{unit}</span></dd></div>
+function Telemetry({ snapshot, setup, view }: { snapshot: Snapshot; setup: Setup; view: CameraView }) {
+  const { flight, phase } = snapshot
+  const forces = flight ?? tunnelForces(airframe(setup))
+  const down = flight?.landed
+  const risk = Math.min(100, Math.round(100 * forces.risk))
+  const ratio = forces.drag > 0 ? forces.lift / forces.drag : 0
+  return <section aria-label="Live telemetry" className="telemetry matte">
+    <dl>
+      <Metric label="L/D ratio" value={down ? '—' : ratio.toFixed(2)} />
+      <Metric label="Stall risk" value={down ? '—' : String(risk)} unit={down ? '' : '%'} alert={!down && risk >= 80} />
+      <Metric label="Airspeed" value={(down ? 0 : forces.airspeed).toFixed(1)} unit="m/s" />
+      <Metric label="Distance" value={(flight?.position.x ?? 0).toFixed(2)} unit="m" />
+      {flight && <Metric label="Altitude" value={(down ? 0 : flight.position.y).toFixed(2)} unit="m" />}
+      {view === 'side' && flight && phase === 'flight' &&
+        <Metric label="Pitch" value={(flight.pitch / DEG).toFixed(1)} unit="°" />}
+    </dl>
+  </section>
 }
 
 export function App() {
   const [setup, setSetup] = useState<Setup>(defaults)
-  const [phase, setPhase] = useState<Phase>('ready')
-  const [flight, setFlight] = useState<Flight | null>(null)
-  const [smoke, setSmoke] = useState(true)
-  const [view, setView] = useState<View>('perspective')
+  const [snapshot, setSnapshot] = useState<Snapshot>({ phase: 'tunnel', flight: null, best: null, newBest: false })
+  const [vectors, setVectors] = useState(false)
+  const [view, setView] = useState<CameraView>('tail')
   const [sound, setSound] = useState(false)
-  const [available, setAvailable] = useState<boolean | null>(null)
-  const [audioError, setAudioError] = useState(false)
-  const [run, setRun] = useState(0)
-
+  const [status, setStatus] = useState<SceneStatus>('preparing')
+  const [queued, setQueued] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [full, setFull] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
+  const rail = useRef<HTMLElement>(null)
   const engine = useRef<ReturnType<typeof mountChamber>>(null)
-  const audio = useRef<ReturnType<typeof createChamberAudio>>(null)
-  const latest = useRef({ setup, smoke, view })
-  const busy = phase === 'launching' || phase === 'flight'
+  const controls = useRef({ setup, vectors, view, audio: null as ChamberAudio | null })
+  const { phase, flight, best, newBest } = snapshot
+  const tunnel = phase === 'tunnel'
+  const landed = phase === 'landed'
+
+  function switchView(value: CameraView) {
+    controls.current.view = value
+    setView(value)
+  }
+  function reset() {
+    setQueued(false)
+    switchView('tail')
+    engine.current?.reset()
+  }
+  function launch() {
+    if (canvas.current?.dataset.phase) engine.current?.launch()
+    else setQueued(true)
+  }
 
   useEffect(() => {
-    latest.current = { setup, smoke, view }
-    audio.current?.setFan(setup.fan)
-  }, [setup, smoke, view])
+    if (status === 'ready' && queued) {
+      setQueued(false)
+      engine.current?.launch()
+    }
+  }, [queued, status])
 
   useEffect(() => {
     const element = canvas.current!
-    const scene = mountChamber(element, () => latest.current, (next, data) => {
-      setPhase(next)
-      setFlight(data)
-    })
-    engine.current = scene
-    setAvailable(!!scene)
-    const loseContext = (event: Event) => {
-      event.preventDefault()
-      setAvailable(false)
+    let disposed = false
+    async function start() {
+      // The first view can paint while the WebGL code and instrument fonts arrive.
+      const [{ mountChamber }] = await Promise.all([
+        import('./chamberScene'),
+        document.fonts.load('700 24px "Space Grotesk"').catch(() => []),
+        document.fonts.load('500 16px "JetBrains Mono"').catch(() => []),
+      ])
+      if (disposed) return
+      engine.current = mountChamber(element, rail.current!, () => controls.current, (next) => {
+        if (next.phase === 'landed') switchView('orbit')
+        setSnapshot(next)
+      }, () => setStatus('ready'))
+      if (!engine.current) setStatus('unsupported')
+      else await engine.current.prepared
     }
-    const restoreContext = () => setAvailable(true)
-    element.addEventListener('webglcontextlost', loseContext)
-    element.addEventListener('webglcontextrestored', restoreContext)
+    void start().catch(() => {
+      if (!disposed) setStatus('failed')
+    })
+    const lose = (event: Event) => {
+      event.preventDefault()
+      setStatus('lost')
+    }
+    const restore = () => {
+      reset()
+      setStatus('ready')
+    }
+    // A pointer click leaves its button focused. Only a keyboard-focused button owns Space.
+    let keyboardFocus = true
+    const onPointer = () => { keyboardFocus = false }
+    function onKey(event: KeyboardEvent) {
+      if (event.code === 'Tab') keyboardFocus = true
+      if (event.altKey || event.metaKey || event.ctrlKey || event.repeat) return
+      if (event.code === 'KeyR') {
+        event.preventDefault()
+        reset()
+      }
+      if (event.code === 'Space' && (!element.dataset.phase || element.dataset.phase === 'tunnel')) {
+        if (keyboardFocus && (event.target instanceof HTMLButtonElement || event.target instanceof HTMLSelectElement)) return
+        event.preventDefault()
+        launch()
+      }
+    }
+    const onFull = () => setFull(!!document.fullscreenElement)
+    document.addEventListener('fullscreenchange', onFull)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('pointerdown', onPointer)
+    element.addEventListener('webglcontextlost', lose)
+    element.addEventListener('webglcontextrestored', restore)
     return () => {
-      scene?.dispose()
-      void audio.current?.dispose()
-      element.removeEventListener('webglcontextlost', loseContext)
-      element.removeEventListener('webglcontextrestored', restoreContext)
+      disposed = true
+      engine.current?.dispose()
+      engine.current = null
+      void controls.current.audio?.dispose()
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointer)
+      document.removeEventListener('fullscreenchange', onFull)
+      element.removeEventListener('webglcontextlost', lose)
+      element.removeEventListener('webglcontextrestored', restore)
     }
   }, [])
 
+  useEffect(() => {
+    if (!notice) return
+    const timeout = window.setTimeout(() => setNotice(''), 3500)
+    return () => window.clearTimeout(timeout)
+  }, [notice])
+
   async function toggleAudio() {
-    audio.current ??= createChamberAudio()
-    setAudioError(false)
     try {
-      if (sound) await audio.current.mute()
-      else await audio.current.enable(setup.fan)
+      controls.current.audio ??= createChamberAudio()
+      await controls.current.audio.setEnabled(!sound)
       setSound(!sound)
     } catch {
-      setAudioError(true)
+      setNotice('Audio unavailable in this browser')
     }
   }
 
-  function launch() {
-    if (!engine.current || busy || !available) return
-    setRun((number) => number + 1)
-    engine.current.launch()
-    audio.current?.launch()
+  async function toggleFull() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await document.documentElement.requestFullscreen()
+    } catch {
+      setNotice('Full screen unavailable in this window')
+    }
   }
 
-  function reset() {
-    engine.current?.reset()
-    setSetup(defaults)
+  function change(next: Setup) {
+    controls.current.setup = next
+    controls.current.audio?.crease()
+    setSetup(next)
   }
 
-  const distance = flight ? Math.hypot(flight.position.x, flight.position.z).toFixed(2) : '—'
-  const serial = String(phase === 'ready' ? run + 1 : run).padStart(3, '0')
+  function showVectors(value: boolean) {
+    controls.current.vectors = value
+    setVectors(value)
+  }
 
   return (
-    <>
-      <header className="topbar">
-        <div className="shell topbar-inner">
-          <div className="brand">
-            <span className="brand-mark"><Icon name="plane" size={22} /></span>
-            <span>Paperwind<span className="brand-light"> Lab</span></span>
-          </div>
-          <div className="topbar-right">
-            <span className="topbar-label">AERODYNAMICS WORKBENCH</span>
-            <button className="sound-button" onClick={() => void toggleAudio()} aria-label="Chamber audio" aria-pressed={sound}
-              title={sound ? 'Mute chamber audio' : 'Enable chamber audio'}>
-              <Icon name={sound ? 'sound' : 'mute'} />
-            </button>
-          </div>
+    <main className="simulator" data-phase={phase}>
+      <canvas className="stage" ref={canvas} aria-label="Three-dimensional wind tunnel and test hall"
+        data-interactive={tunnel || (landed && view === 'orbit')} />
+      {status !== 'ready' && <img className="first-frame" src="/tunnel.webp" alt="" fetchPriority="high" />}
+      <header className="hud-header">
+        <div className="identity">
+          <h1><Mark />AERO <span>//</span> <span>01</span></h1>
+          <span className="mode" role="status"><i />{status === 'preparing' ? 'Preparing' : phaseLabels[phase]}</span>
+        </div>
+        <div className="best">
+          <Icon name="trophy" size={16} /><span>Personal best</span>
+          <strong>{best === null ? '—' : best.toFixed(2)} m</strong>
         </div>
       </header>
-
-      {audioError && <p className="audio-error shell" role="status">Chamber audio is unavailable in this browser.</p>}
-      <main className="shell">
-        <section className="intro" aria-labelledby="page-title">
-          <div>
-            <p className="eyebrow"><span /> PAPER FLIGHT SIMULATOR</p>
-            <h1 id="page-title">Wind tunnel</h1>
-            <p className="subtitle">Tune your paper glider. See how it flies.</p>
-          </div>
-          <div className="run-id"><span>TEST RUN</span><strong>{serial}</strong></div>
-        </section>
-
-        <div className="workbench">
-          <section className="viewer" aria-label="Wind tunnel view">
-            <div className="viewer-head">
-              <h2><Icon name="target" size={16} /> Test chamber</h2>
-              <span className="chamber-status" role="status"><i />{available === null ? 'Starting chamber' : available ? status[phase] : 'Chamber offline'}</span>
-            </div>
-            <div className="viewport">
-              <canvas ref={canvas} aria-label="Three-dimensional paper glider in the wind tunnel" />
-              {available === false && <p className="viewport-message" role="status">This chamber requires WebGL 2.</p>}
-              <div className="reticle" aria-hidden="true"><i /><i /><i /><i /></div>
-              <div className="viewport-top" aria-hidden="true">
-                <span className="viewport-tag">A–01</span>
-                <span>TEST SECTION</span>
-              </div>
-              {phase === 'landed' && <div className="result" role="status">
-                <span>LANDING DISTANCE</span><strong>{distance} <small>m</small></strong>
-              </div>}
-              <div className="viewport-bottom">
-                <span className="flow-indicator"><span aria-hidden="true">←</span> HEADWIND</span>
-                <div className="viewer-tools">
-                  <button type="button" className="viewer-button" aria-pressed={smoke} onClick={() => setSmoke(!smoke)}>
-                    <Icon name="smoke" size={16} /> Smoke
-                  </button>
-                  <button type="button" className="viewer-button" onClick={() => setView(view === 'side' ? 'perspective' : 'side')}
-                    aria-label={'Camera view: ' + (view === 'side' ? 'Side' : 'Perspective')}>
-                    <Icon name="view" size={16} /> {view === 'side' ? 'Side' : 'Perspective'}
-                    <Icon name="chevron" size={13} />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="console" aria-labelledby="controls-title">
-            <div className="console-head">
-              <h2 id="controls-title"><Icon name="settings" size={17} /> Flight controls</h2>
-              <button className="reset-button" onClick={reset} title="Reset settings and flight" aria-label="Reset settings and flight">
-                <Icon name="reset" size={18} />
-              </button>
-            </div>
-            <fieldset disabled={busy}>
-              <legend>Airframe</legend>
-              {controls.slice(0, 3).map((control) => <Setting key={control.key} control={control} value={setup[control.key]}
-                onChange={(value) => setSetup({ ...setup, [control.key]: value })} />)}
-            </fieldset>
-            <fieldset disabled={busy}>
-              <legend>Airflow</legend>
-              {controls.slice(3).map((control) => <Setting key={control.key} control={control} value={setup[control.key]}
-                onChange={(value) => setSetup({ ...setup, [control.key]: value })} />)}
-            </fieldset>
-            <div className="launch-area">
-              <button type="button" className="launch-button" disabled={busy || !available} onClick={launch}>
-                {phase === 'launching' ? 'Folding airframe' : phase === 'flight' ? 'Flight in progress' : phase === 'landed' ? 'Launch again' : 'Launch glider'}
-                <Icon name="arrow" size={20} />
-              </button>
-            </div>
-          </section>
+      <div className="utilities">
+        <button className="matte icon-button" aria-label="Sound" aria-pressed={sound} onClick={() => void toggleAudio()}
+          title={sound ? 'Mute sound' : 'Enable sound'}>
+          <Icon name={sound ? 'sound' : 'mute'} />
+        </button>
+        {document.fullscreenEnabled && <button className="matte icon-button" aria-label="Full screen" aria-pressed={full}
+          title={full ? 'Exit full screen' : 'Full screen'} onClick={() => void toggleFull()}>
+          <Icon name={full ? 'shrink' : 'expand'} />
+        </button>}
+      </div>
+      {tunnel && (
+        <div className="flow-switch matte segmented" role="group" aria-label="Flow visualization">
+          <button aria-pressed={!vectors} onClick={() => showVectors(false)}>
+            <Icon name="smoke" size={16} /> Smoke only
+          </button>
+          <button aria-pressed={vectors} onClick={() => showVectors(true)} aria-label="Flow + L/D Vectors" title="Flow + L/D Vectors">
+            <Icon name="vectors" size={16} /> Flow + L/D Vectors
+          </button>
         </div>
-
-        <section className="telemetry" aria-labelledby="telemetry-title">
-          <div className="telemetry-head">
-            <h2 id="telemetry-title"><Icon name="signal" size={16} /> Flight telemetry</h2>
-            <span className="telemetry-status">{busy ? 'RECORDING' : phase === 'landed' ? 'RUN COMPLETE' : 'STANDBY'}</span>
-          </div>
-          <dl className="metrics">
-            <Metric label="Distance" value={distance} unit="m" />
-            <Metric label="Airspeed" value={flight?.airspeed.toFixed(2) ?? '—'} unit="m/s" />
-            <Metric label="Altitude" value={phase === 'landed' ? '0.00' : flight?.position.y.toFixed(2) ?? '—'} unit="m" />
-            <Metric label="Angle of attack" value={flight ? (flight.alpha * 180 / Math.PI).toFixed(1) : '—'} unit="°" />
-            <Metric label="Wing loading" value={wingLoading(setup.trim).toFixed(2)} unit="N/m²" />
-            <Metric label="Flight time" value={flight?.time.toFixed(2) ?? '—'} unit="s" />
-          </dl>
-        </section>
-      </main>
-
-      <footer className="shell footer"><span>PAPERWIND LAB</span><span>DAY 28 <i /> FLIGHT EXPERIMENT</span></footer>
-    </>
+      )}
+      <Inspector rail={rail} setup={setup} change={change} launch={launch} queued={queued}
+        ready={status === 'ready' || status === 'preparing'} hidden={!tunnel} />
+      {phase !== 'release' && <Telemetry snapshot={snapshot} setup={setup} view={view} />}
+      {tunnel && <div className="orbit-hint">
+        <Icon name="orbit" size={20} /> Drag to orbit
+        <button type="button" aria-label="Reset camera" title="Reset camera" onClick={() => engine.current?.resetCamera()}>
+          <Icon name="reset" size={15} />
+        </button>
+      </div>}
+      {(landed || phase === 'flight') && <div className="camera-switch matte segmented" role="group" aria-label="Flight camera">
+        {(Object.keys(views) as CameraView[]).filter((key) => landed || key !== 'orbit').map((key) => (
+          <button key={key} aria-pressed={view === key} onClick={() => switchView(key)}>
+            <Icon name={key} size={18} /> {views[key]}
+          </button>
+        ))}
+      </div>}
+      {phase === 'flight' && view === 'side' && flight && flight.risk >= 1 && !flight.landed &&
+        <div className="stall" role="status">Stall</div>}
+      {landed && flight && <section className="result matte" role="status">
+        <div>
+          <span>{newBest ? 'New personal best' : 'Landing distance'}</span>
+          <strong>{flight.position.x.toFixed(2)}<small> m</small></strong>
+        </div>
+        <span className="airtime">{flight.time.toFixed(2)} s</span>
+      </section>}
+      {!tunnel && <button className="return matte" onClick={reset} aria-keyshortcuts="R">
+        <Icon name="replay" /> Back to tunnel <kbd>R</kbd>
+      </button>}
+      {status === 'unsupported' && <div className="notice matte" role="alert">WebGL 2 is required. Enable hardware acceleration to open the tunnel.</div>}
+      {status === 'lost' && <div className="notice matte" role="status">Restoring the 3D view…</div>}
+      {status === 'failed' && <div className="notice matte" role="alert">Could not open the tunnel. Reload to retry.</div>}
+      {notice && <div className="notice matte" role="status">{notice}</div>}
+    </main>
   )
 }
