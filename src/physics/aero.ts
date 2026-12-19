@@ -23,7 +23,7 @@ export const DEG = Math.PI / 180
 export const LAUNCH_HEIGHT = 1.65
 export const HALF_HALL = 8
 export const CEILING = 11
-export const gravity = 9.81
+const gravity = 9.81
 const density = 1.225
 
 // Positions are shared by the hall's fixtures and their velocity fields, in metres.

@@ -107,11 +107,9 @@ export function createEffects(m: Finishes) {
   const best = new THREE.Group()
   const gate = new THREE.Group()
   best.add(gate)
-  const post = new THREE.MeshBasicMaterial({ color: orange, transparent: true, opacity: 0.98 })
-  const halo = new THREE.MeshBasicMaterial({ color: orange, transparent: true, opacity: 0.13, depthWrite: false })
+  const post = new THREE.MeshBasicMaterial({ color: orange })
   for (const side of [-1, 1]) {
     box(gate, post, 0, 4.5, side * 2.91, 0.028, 9, 0.028)
-    box(gate, halo, 0, 4.5, side * 2.91, 0.096, 9, 0.096)
   }
   box(gate, post, 0, 0.028, 0, 0.08, 0.012, 5.85)
   const flag = label('PERSONAL BEST', 0.29, true)

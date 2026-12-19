@@ -120,7 +120,7 @@ export function decal(texture: THREE.Texture, opacity = 1) {
   })
 }
 
-export function contactShadow() {
+function contactShadow() {
   return drawing(128, 128, (c) => {
     const blur = c.createRadialGradient(64, 64, 0, 64, 64, 64)
     blur.addColorStop(0, 'rgba(17,19,22,.88)')

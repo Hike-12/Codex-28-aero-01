@@ -78,7 +78,7 @@ export function cameraRig(canvas: HTMLCanvasElement) {
   }
 
   function update(nextPhase: Phase, nextView: CameraView, flight: Flight | null, position: THREE.Vector3,
-    release: number, dt: number, reduce: boolean) {
+    release: number, dt: number, reduce: boolean, vectors: boolean) {
     const home = nextPhase === 'tunnel' && phase !== 'tunnel'
     const landing = nextPhase === 'landed' && phase !== 'landed'
     if (home || landing) reset()
@@ -92,15 +92,15 @@ export function cameraRig(canvas: HTMLCanvasElement) {
     if (!flight) {
       const portion = 1 - release
       const available = Math.max(1, width - inspector)
-      const top = lowPanel ? height < 650 ? 152 : 124 : height < 560 ? 82 : 0
-      const bottom = lowPanel || (height < 560 ? 64 : 0)
-      const visibleHeight = Math.max(height * 0.23, height - bottom - top)
-      const desiredHeight = Math.max(0.327, 0.463 * visibleHeight / available)
+      const visibleHeight = Math.max(1, height - lowPanel)
+      // Frame the wing more tightly on narrow screens. Leave extra room for force labels.
+      const span = vectors ? 0.463 : 0.378
+      const desiredHeight = Math.max(0.327, span * visibleHeight / available)
       const frameHeight = desiredHeight * height / visibleHeight
       const labFov = 2 * Math.atan(frameHeight / (2 * 0.487 * zoom)) / DEG
       fov = THREE.MathUtils.lerp(labFov, width < 610 ? 61 : 46, release)
       panelX = THREE.MathUtils.lerp(panelX, inspector / 2, smooth)
-      panelY = THREE.MathUtils.lerp(panelY, (bottom - top) / 2, smooth)
+      panelY = THREE.MathUtils.lerp(panelY, lowPanel / 2, smooth)
       dx = panelX * portion
       dy = panelY * portion
       target.set(-0.015 * portion, LAUNCH_HEIGHT - 0.024 * portion, 0)
@@ -142,7 +142,6 @@ export function cameraRig(canvas: HTMLCanvasElement) {
       forward.set(Math.cos(flightBearing), 0, Math.sin(flightBearing))
       target.copy(position).addScaledVector(forward, lookAhead)
       target.y += lookAhead * 0.29
-      if (landed) dy = -height * 0.045
     }
     if (!ready || home) camera.fov = fov
     else camera.fov = THREE.MathUtils.lerp(camera.fov, fov, smooth)

@@ -9,7 +9,7 @@ import { createInstruments } from '../geometry/instruments'
 import { finishes, studioLights } from '../geometry/studio'
 import { advanceFlight, airframe, LAUNCH_HEIGHT, startFlight, STEP, tunnelForces,
   type Airframe, type Flight, type Setup, type Vector } from '../physics/aero'
-import { readRecord, saveRecord } from '../physics/record'
+import { pathSampleRate, readRecord, saveRecord } from '../physics/record'
 import { createStreamlines } from '../shaders/streamlines'
 import { cameraRig, type CameraView, type Phase } from './camera'
 
@@ -18,6 +18,7 @@ export type Snapshot = {
   flight: Flight | null
   best: number | null
   newBest: boolean
+  profile: { path: readonly Vector[]; peak: number } | null
 }
 type Controls = { setup: Setup; vectors: boolean; view: CameraView; audio: ChamberAudio | null }
 
@@ -53,7 +54,7 @@ function rest(body: THREE.Group, flight: Flight, plane: Airframe, elapsed: numbe
   body.rotation.set(roll, -flight.yaw, pitch, 'YZX')
 }
 
-export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read: () => Controls,
+export function mountChamber(canvas: HTMLCanvasElement, frame: HTMLElement, read: () => Controls,
   report: (data: Snapshot) => void, ready: () => void) {
   const context = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' })
   if (!context) return null
@@ -95,7 +96,6 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
   scene.add(key, key.target, rim, ambient)
 
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
-  const compact = window.matchMedia('(max-width: 760px) and (orientation: portrait)')
   function resize() {
     const width = Math.max(1, canvas.clientWidth)
     const height = Math.max(1, canvas.clientHeight)
@@ -104,13 +104,13 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
       renderer.setPixelRatio(ratio)
       renderer.setSize(width, height, false)
     }
-    camera.resize(width, height, compact.matches || rail.dataset.collapsed === 'true' ? 0 : rail.offsetWidth + 28,
-      compact.matches ? Math.max(152, rail.offsetHeight + 24) : 0)
+    // The poster and the live camera share the part of the tunnel clear of controls.
+    camera.resize(width, height, width - frame.offsetWidth, height - frame.offsetHeight)
   }
   resize()
   const observer = new ResizeObserver(resize)
   observer.observe(canvas)
-  observer.observe(rail)
+  observer.observe(frame)
 
   let phase: Phase = 'tunnel'
   let flight: Flight | null = null
@@ -122,6 +122,7 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
   let best = readRecord()
   let newBest = false
   let path: Vector[] = []
+  let peak = LAUNCH_HEIGHT
   let elapsed = 0
   let phaseTime = 0
   let accumulator = 0
@@ -135,7 +136,7 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
 
   function publish() {
     canvas.dataset.phase = phase
-    report({ phase, flight, best: best?.distance ?? null, newBest })
+    report({ phase, flight, best: best?.distance ?? null, newBest, profile: phase === 'landed' ? { path, peak } : null })
     lastReport = elapsed
   }
 
@@ -179,6 +180,7 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
     phase = 'release'
     phaseTime = 0
     path = [{ x: 0, y: LAUNCH_HEIGHT, z: 0 }]
+    peak = LAUNCH_HEIGHT
     effects.prepare(best)
     read().audio?.release()
     publish()
@@ -204,7 +206,8 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
       accumulator += dt
       while (accumulator >= STEP && !flight.landed) {
         flight = advanceFlight(flight, plane)
-        if (flight.time >= path.length / 30) path.push(flight.position)
+        peak = Math.max(peak, flight.position.y)
+        if (!flight.landed && flight.time >= path.length / pathSampleRate) path.push(flight.position)
         accumulator -= STEP
       }
       if (flight.landed) {
@@ -274,7 +277,7 @@ export function mountChamber(canvas: HTMLCanvasElement, rail: HTMLElement, read:
     const sunlight = flight && !quiet ? 0.5 + 0.5 * Math.cos((body.position.x - 2.2) * 2 * Math.PI / 5) : 0.5
     key.intensity = 1.49 - retract * (0.74 - sunlight * 0.44)
     ambient.intensity = 0.94 - retract * 0.19
-    camera.update(phase, view, flight, body.position, turning, dt, quiet)
+    camera.update(phase, view, flight, body.position, turning, dt, quiet, vectors)
     if (phase === 'tunnel' && vectors) instruments.annotate(camera.camera, canvas.clientWidth, canvas.clientHeight)
     if (audio && elapsed - lastAudio > 0.07) {
       audio.speed(flight ? flight.landed ? 0 : flight.airspeed : plane.speed * (1 - aperture), !flight)

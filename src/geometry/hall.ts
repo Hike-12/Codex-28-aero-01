@@ -42,8 +42,9 @@ function turbines(shell: THREE.Group, m: Finishes) {
     for (let i = -3; i <= 3; i++) {
       box(frame, m.graphite, i * 0.24, 0, 0.157, 0.014, 1.88 * Math.sqrt(1 - (i * 0.24) ** 2), 0.014)
     }
-    // Batch the static cages and hubs across the whole hall. Only the blades rotate.
-    for (const part of [...frame.children]) if (part !== rotor) shell.attach(part)
+    // Collect the static parts before attach reparents them and changes frame.children.
+    const staticParts = frame.children.filter(part => part !== rotor)
+    for (const part of staticParts) shell.attach(part)
   }
 
   for (const x of fans) {

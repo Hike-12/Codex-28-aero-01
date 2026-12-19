@@ -1,46 +1,56 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createChamberAudio, type ChamberAudio } from '../audio/chamberAudio'
-import { DEG, airframe, defaults, tunnelForces, type Setup } from '../physics/aero'
+import { defaults, type Setup } from '../physics/aero'
 import type { mountChamber, Snapshot } from './chamberScene'
 import type { CameraView } from './camera'
 import { Icon, Mark } from './Icon'
-import { Inspector } from './Inspector'
+import { Inspector, selectedPreset } from './Inspector'
+import { Telemetry } from './Telemetry'
 
 const phaseLabels = { tunnel: 'Tunnel', release: 'Launching', flight: 'Flight', landed: 'Landed' }
-const views = { tail: 'Tail chase', side: 'Side telemetry', orbit: 'Free orbit' } as const
+const views = [
+  { id: 'tail', label: 'Tail chase', short: 'Tail' },
+  { id: 'side', label: 'Side telemetry', short: 'Side' },
+  { id: 'orbit', label: 'Free orbit', short: 'Orbit' },
+] as const
 type SceneStatus = 'preparing' | 'ready' | 'unsupported' | 'lost' | 'failed'
 
-function Metric({ label, value, unit, alert = false }: { label: string; value: string; unit?: string; alert?: boolean }) {
-  return (
-    <div className="metric" data-alert={alert}>
-      <dt>{label}</dt>
-      <dd>{value}{unit && <span>{unit}</span>}</dd>
-    </div>
-  )
+type ViewProps = {
+  tunnel: boolean
+  landed: boolean
+  vectors: boolean
+  view: CameraView
+  showVectors: (value: boolean) => void
+  switchView: (value: CameraView) => void
 }
 
-function Telemetry({ snapshot, setup, view }: { snapshot: Snapshot; setup: Setup; view: CameraView }) {
-  const { flight, phase } = snapshot
-  const forces = flight ?? tunnelForces(airframe(setup))
-  const down = flight?.landed
-  const risk = Math.min(100, Math.round(100 * forces.risk))
-  const ratio = forces.drag > 0 ? forces.lift / forces.drag : 0
-  return <section aria-label="Live telemetry" className="telemetry matte">
-    <dl>
-      <Metric label="L/D ratio" value={down ? '—' : ratio.toFixed(2)} />
-      <Metric label="Stall risk" value={down ? '—' : String(risk)} unit={down ? '' : '%'} alert={!down && risk >= 80} />
-      <Metric label="Airspeed" value={(down ? 0 : forces.airspeed).toFixed(1)} unit="m/s" />
-      <Metric label="Distance" value={(flight?.position.x ?? 0).toFixed(2)} unit="m" />
-      {flight && <Metric label="Altitude" value={(down ? 0 : flight.position.y).toFixed(2)} unit="m" />}
-      {view === 'side' && flight && phase === 'flight' &&
-        <Metric label="Pitch" value={(flight.pitch / DEG).toFixed(1)} unit="°" />}
-    </dl>
-  </section>
+function ViewControls({ tunnel, landed, vectors, view, showVectors, switchView }: ViewProps) {
+  const position = tunnel ? Number(vectors) : views.findIndex(camera => camera.id === view)
+  const indicator = { '--index': position, '--count': tunnel ? 2 : views.length } as CSSProperties
+  if (tunnel) {
+    return <div className="flow-switch segmented" role="group" aria-label="Flow visualization" style={indicator}>
+      <button aria-pressed={!vectors} onClick={() => showVectors(false)} aria-label="Smoke only">
+        <Icon name="smoke" /><span>Smoke<span className="long-label"> only</span></span>
+      </button>
+      <button aria-pressed={vectors} onClick={() => showVectors(true)} aria-label="Flow + L/D Vectors" title="Flow + L/D Vectors">
+        <Icon name="vectors" /><span><span className="long-label">Flow + L/D </span>Vectors</span>
+      </button>
+    </div>
+  }
+  return <div className="camera-switch segmented" role="group" aria-label="Flight camera" style={indicator}>
+    {views.map(({ id, label, short }) => (
+      <button key={id} aria-label={label} aria-pressed={view === id} onClick={() => switchView(id)}
+        disabled={id === 'orbit' && !landed} title={id === 'orbit' && !landed ? 'Available after landing' : label}>
+        <Icon name={id} /><span className="long-label">{label}</span>
+        <span className="short-label">{short}</span>
+      </button>
+    ))}
+  </div>
 }
 
 export function App() {
   const [setup, setSetup] = useState<Setup>(defaults)
-  const [snapshot, setSnapshot] = useState<Snapshot>({ phase: 'tunnel', flight: null, best: null, newBest: false })
+  const [snapshot, setSnapshot] = useState<Snapshot>({ phase: 'tunnel', flight: null, best: null, newBest: false, profile: null })
   const [vectors, setVectors] = useState(false)
   const [view, setView] = useState<CameraView>('tail')
   const [sound, setSound] = useState(false)
@@ -49,10 +59,12 @@ export function App() {
   const [notice, setNotice] = useState('')
   const [full, setFull] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
-  const rail = useRef<HTMLElement>(null)
+  const frame = useRef<HTMLDivElement>(null)
   const engine = useRef<ReturnType<typeof mountChamber>>(null)
   const controls = useRef({ setup, vectors, view, audio: null as ChamberAudio | null })
-  const { phase, flight, best, newBest } = snapshot
+  const [collapsed, setCollapsed] = useState(false)
+  const [drawer, setDrawer] = useState(false)
+  const { phase, best } = snapshot
   const tunnel = phase === 'tunnel'
   const landed = phase === 'landed'
 
@@ -88,7 +100,7 @@ export function App() {
         document.fonts.load('500 16px "JetBrains Mono"').catch(() => []),
       ])
       if (disposed) return
-      engine.current = mountChamber(element, rail.current!, () => controls.current, (next) => {
+      engine.current = mountChamber(element, frame.current!, () => controls.current, (next) => {
         if (next.phase === 'landed') switchView('orbit')
         setSnapshot(next)
       }, () => setStatus('ready'))
@@ -117,7 +129,7 @@ export function App() {
         reset()
       }
       if (event.code === 'Space' && (!element.dataset.phase || element.dataset.phase === 'tunnel')) {
-        if (keyboardFocus && (event.target instanceof HTMLButtonElement || event.target instanceof HTMLSelectElement)) return
+        if (keyboardFocus && event.target instanceof HTMLButtonElement) return
         event.preventDefault()
         launch()
       }
@@ -178,72 +190,65 @@ export function App() {
   }
 
   return (
-    <main className="simulator" data-phase={phase}>
-      <canvas className="stage" ref={canvas} aria-label="Three-dimensional wind tunnel and test hall"
-        data-interactive={tunnel || (landed && view === 'orbit')} />
-      {status !== 'ready' && <img className="first-frame" src="/tunnel.webp" alt="" fetchPriority="high" />}
-      <header className="hud-header">
-        <div className="identity">
+    <main className="simulator" data-phase={phase} data-collapsed={collapsed} data-drawer={drawer}>
+      <header className="bar">
+        <div className="hud-header">
           <h1><Mark />AERO <span>//</span> <span>01</span></h1>
           <span className="mode" role="status"><i />{status === 'preparing' ? 'Preparing' : phaseLabels[phase]}</span>
+          <div className="best">
+            <span><span className="long-label">Personal </span>best</span>
+            <strong>{best === null ? '—' : best.toFixed(2) + ' m'}</strong>
+          </div>
         </div>
-        <div className="best">
-          <Icon name="trophy" size={16} /><span>Personal best</span>
-          <strong>{best === null ? '—' : best.toFixed(2)} m</strong>
+        <ViewControls {...{ tunnel, landed, vectors, view, showVectors, switchView }} />
+        <div className="utilities">
+          <button className="icon-button" aria-label="Sound" aria-pressed={sound} onClick={() => void toggleAudio()}
+            title={sound ? 'Mute sound' : 'Enable sound'}>
+            <Icon name={sound ? 'sound' : 'mute'} size={20} />
+          </button>
+          {document.fullscreenEnabled && <button className="icon-button" aria-label="Full screen" aria-pressed={full}
+            title={full ? 'Exit full screen' : 'Full screen'} onClick={() => void toggleFull()}>
+            <Icon name={full ? 'shrink' : 'expand'} size={20} />
+          </button>}
         </div>
       </header>
-      <div className="utilities">
-        <button className="matte icon-button" aria-label="Sound" aria-pressed={sound} onClick={() => void toggleAudio()}
-          title={sound ? 'Mute sound' : 'Enable sound'}>
-          <Icon name={sound ? 'sound' : 'mute'} />
-        </button>
-        {document.fullscreenEnabled && <button className="matte icon-button" aria-label="Full screen" aria-pressed={full}
-          title={full ? 'Exit full screen' : 'Full screen'} onClick={() => void toggleFull()}>
-          <Icon name={full ? 'shrink' : 'expand'} />
-        </button>}
+
+      <div className="viewport">
+        <canvas className="stage" ref={canvas} aria-label="Three-dimensional wind tunnel and test hall"
+          data-interactive={tunnel || (landed && view === 'orbit')} />
+        <div className="framing" ref={frame}>
+          {status !== 'ready' && <img className="first-frame" src="/tunnel.webp" alt="" fetchPriority="high" />}
+        </div>
+        <Inspector setup={setup} change={change} hidden={!tunnel} collapsed={collapsed}
+          toggle={() => setCollapsed(!collapsed)} />
+        {status === 'unsupported' && <div className="notice" role="alert">WebGL 2 is required. Enable hardware acceleration to open the tunnel.</div>}
+        {status === 'lost' && <div className="notice" role="status">Restoring the 3D view…</div>}
+        {status === 'failed' && <div className="notice" role="alert">Could not open the tunnel. Reload to retry.</div>}
+        {notice && <div className="notice" role="status">{notice}</div>}
       </div>
-      {tunnel && (
-        <div className="flow-switch matte segmented" role="group" aria-label="Flow visualization">
-          <button aria-pressed={!vectors} onClick={() => showVectors(false)}>
-            <Icon name="smoke" size={16} /> Smoke only
+
+      <footer className="dock">
+        <Telemetry snapshot={snapshot} setup={setup} view={view} />
+        {tunnel && <div className="orbit-hint">
+          <Icon name="orbit" size={20} /><span>Drag to orbit</span>
+          <button className="icon-button" aria-label="Reset camera" title="Reset camera" onClick={() => engine.current?.resetCamera()}>
+            <Icon name="reset" size={16} />
           </button>
-          <button aria-pressed={vectors} onClick={() => showVectors(true)} aria-label="Flow + L/D Vectors" title="Flow + L/D Vectors">
-            <Icon name="vectors" size={16} /> Flow + L/D Vectors
+        </div>}
+        {tunnel ? <>
+          <button type="button" className="drawer-toggle" aria-expanded={drawer} aria-controls="airframe"
+            onClick={() => setDrawer(!drawer)}>
+            <Icon name="controls" /><span>{drawer ? 'Airframe' : selectedPreset(setup) ?? 'Custom fold'}</span>
+            <Icon name="down" size={16} />
           </button>
-        </div>
-      )}
-      <Inspector rail={rail} setup={setup} change={change} launch={launch} queued={queued}
-        ready={status === 'ready' || status === 'preparing'} hidden={!tunnel} />
-      {phase !== 'release' && <Telemetry snapshot={snapshot} setup={setup} view={view} />}
-      {tunnel && <div className="orbit-hint">
-        <Icon name="orbit" size={20} /> Drag to orbit
-        <button type="button" aria-label="Reset camera" title="Reset camera" onClick={() => engine.current?.resetCamera()}>
-          <Icon name="reset" size={15} />
-        </button>
-      </div>}
-      {(landed || phase === 'flight') && <div className="camera-switch matte segmented" role="group" aria-label="Flight camera">
-        {(Object.keys(views) as CameraView[]).filter((key) => landed || key !== 'orbit').map((key) => (
-          <button key={key} aria-pressed={view === key} onClick={() => switchView(key)}>
-            <Icon name={key} size={18} /> {views[key]}
+          <button className="launch-button action" disabled={queued || (status !== 'ready' && status !== 'preparing')}
+            onClick={launch} aria-keyshortcuts="Space">
+            <Icon name="launch" size={21} /><span>{queued ? 'Queued' : 'Launch'}</span><kbd>Space</kbd>
           </button>
-        ))}
-      </div>}
-      {phase === 'flight' && view === 'side' && flight && flight.risk >= 1 && !flight.landed &&
-        <div className="stall" role="status">Stall</div>}
-      {landed && flight && <section className="result matte" role="status">
-        <div>
-          <span>{newBest ? 'New personal best' : 'Landing distance'}</span>
-          <strong>{flight.position.x.toFixed(2)}<small> m</small></strong>
-        </div>
-        <span className="airtime">{flight.time.toFixed(2)} s</span>
-      </section>}
-      {!tunnel && <button className="return matte" onClick={reset} aria-keyshortcuts="R">
-        <Icon name="replay" /> Back to tunnel <kbd>R</kbd>
-      </button>}
-      {status === 'unsupported' && <div className="notice matte" role="alert">WebGL 2 is required. Enable hardware acceleration to open the tunnel.</div>}
-      {status === 'lost' && <div className="notice matte" role="status">Restoring the 3D view…</div>}
-      {status === 'failed' && <div className="notice matte" role="alert">Could not open the tunnel. Reload to retry.</div>}
-      {notice && <div className="notice matte" role="status">{notice}</div>}
+        </> : <button className="return action" onClick={reset} aria-keyshortcuts="R">
+          <Icon name="replay" size={20} /> Back to tunnel <kbd>R</kbd>
+        </button>}
+      </footer>
     </main>
   )
 }

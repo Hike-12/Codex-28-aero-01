@@ -1,6 +1,7 @@
 import type { Vector } from './aero'
 
 export type RecordFlight = { distance: number; path: Vector[] }
+export const pathSampleRate = 30
 const key = 'aero-01.best.v1'
 
 function validPoint(point: Vector) {
